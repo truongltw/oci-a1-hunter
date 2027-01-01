@@ -2,14 +2,19 @@ name: OCI A1.Flex Hunter
 
 on:
   schedule:
-    - cron: '*/20 * * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
     inputs:
       send_status_ping:
-        description: 'Send Telegram status message even when out of capacity (for testing)'
+        description: 'Send Telegram status ping on Out of host capacity (for testing)'
         required: false
         default: true
         type: boolean
+      max_attempts:
+        description: 'Number of launch_instance attempts for this manual run'
+        required: false
+        default: '1'
+        type: string
 
 concurrency:
   group: oci-a1-hunter
@@ -32,7 +37,7 @@ jobs:
       - name: Install OCI SDK
         run: pip install --quiet oci
 
-      - name: Run OCI Resource Manager Apply
+      - name: Hunt OCI A1.Flex via Compute API
         id: oci_hunt
         env:
           OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
@@ -45,13 +50,17 @@ jobs:
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           EVENT_NAME: ${{ github.event_name }}
           SEND_STATUS_PING: ${{ inputs.send_status_ping }}
+          MANUAL_ATTEMPTS: ${{ inputs.max_attempts }}
         run: |
           python3 - <<'PY'
+          import io
           import json
           import os
+          import re
           import sys
           import time
           import urllib.request
+          import zipfile
           import oci
 
           def send_telegram(text: str) -> None:
@@ -77,6 +86,24 @@ jobs:
                   with open(gh_out, "a", encoding="utf-8") as f:
                       f.write(f"{name}={value}\n")
 
+          def lookup_public_ip(compute_client, vnet_client, compartment_id: str, instance_id: str, wait_seconds: int = 30) -> str:
+              end = time.time() + wait_seconds
+              while True:
+                  try:
+                      attachments = compute_client.list_vnic_attachments(
+                          compartment_id=compartment_id, instance_id=instance_id
+                      ).data
+                      for att in attachments:
+                          if att.lifecycle_state == "ATTACHED" and att.vnic_id:
+                              vnic = vnet_client.get_vnic(att.vnic_id).data
+                              if vnic.public_ip:
+                                  return vnic.public_ip
+                  except Exception:
+                      pass
+                  if time.time() >= end:
+                      return "Check OCI Console"
+                  time.sleep(5)
+
           required = [
               "OCI_USER_OCID",
               "OCI_TENANCY_OCID",
@@ -87,7 +114,7 @@ jobs:
           ]
           missing = [k for k in required if not os.environ.get(k, "").strip()]
           if missing:
-              print(f"ERROR: Missing secrets: {', '.join(missing)}")
+              print(f"ERROR: Missing required secrets ({len(missing)}).")
               sys.exit(1)
 
           key_path = "/tmp/oci_api_key.pem"
@@ -99,10 +126,18 @@ jobs:
           tenancy = os.environ["OCI_TENANCY_OCID"].strip()
           stack_id = os.environ["OCI_STACK_ID"].strip()
           region = os.environ["OCI_REGION"].strip()
-          is_manual_ping = (
-              os.environ.get("EVENT_NAME") == "workflow_dispatch"
-              and os.environ.get("SEND_STATUS_PING", "").lower() == "true"
-          )
+          event_name = os.environ.get("EVENT_NAME", "")
+          is_manual = event_name == "workflow_dispatch"
+          is_manual_ping = is_manual and os.environ.get("SEND_STATUS_PING", "").lower() == "true"
+
+          if is_manual:
+              try:
+                  max_attempts = max(1, min(10, int(os.environ.get("MANUAL_ATTEMPTS", "1") or "1")))
+              except ValueError:
+                  max_attempts = 1
+          else:
+              max_attempts = 6
+          sleep_seconds = 45
 
           config = {
               "user": os.environ["OCI_USER_OCID"].strip(),
@@ -113,6 +148,7 @@ jobs:
           }
           oci.config.validate_config(config)
 
+          identity = oci.identity.IdentityClient(config)
           compute = oci.core.ComputeClient(config)
           vnet = oci.core.VirtualNetworkClient(config)
           rm = oci.resource_manager.ResourceManagerClient(config)
@@ -125,133 +161,155 @@ jobs:
           ]
           if a1_instances:
               inst = a1_instances[0]
-              ip_info = "N/A"
-              try:
-                  attachments = compute.list_vnic_attachments(
-                      compartment_id=tenancy, instance_id=inst.id
-                  ).data
-                  if attachments:
-                      vnic = vnet.get_vnic(attachments[0].vnic_id).data
-                      ip_info = vnic.public_ip or "N/A"
-              except Exception as exc:
-                  print(f"Could not fetch VNIC IP: {exc}")
+              ip_info = lookup_public_ip(compute, vnet, tenancy, inst.id, wait_seconds=10)
               msg = (
                   f"OCI A1.Flex da ton tai!\n"
                   f"Name: {inst.display_name}\n"
                   f"State: {inst.lifecycle_state}\n"
-                  f"OCPU/RAM: {inst.shape_config.ocpus} OCPU / {inst.shape_config.memory_in_gbs} GB\n"
+                  f"Spec: {inst.shape_config.ocpus} OCPU / {inst.shape_config.memory_in_gbs} GB\n"
                   f"Public IP: {ip_info}\n"
                   f"Workflow se tu dong tat."
               )
-              print(msg)
+              print("Existing A1.Flex instance detected; details sent to Telegram.")
               send_telegram(msg)
               set_output("should_disable", "true")
               sys.exit(0)
 
-          recent_jobs = rm.list_jobs(
-              stack_id=stack_id, sort_by="TIMECREATED", sort_order="DESC", limit=1
-          ).data
-          if recent_jobs and recent_jobs[0].lifecycle_state in {"ACCEPTED", "IN_PROGRESS"}:
-              print(f"Job {recent_jobs[0].id} is still {recent_jobs[0].lifecycle_state}; skipping.")
-              sys.exit(0)
+          # Read image_id, ssh_authorized_keys, and spec from the user's private OCI Stack (keeps repo 100% free of personal IDs/keys)
+          tf_resp = rm.get_stack_tf_config(stack_id)
+          raw_zip = tf_resp.data if isinstance(tf_resp.data, (bytes, bytearray)) else tf_resp.data.content
+          tf_text = ""
+          with zipfile.ZipFile(io.BytesIO(raw_zip)) as zf:
+              for name in zf.namelist():
+                  if name.endswith(".tf"):
+                      tf_text += zf.read(name).decode("utf-8", errors="replace") + "\n"
 
-          print(f"Creating Apply job for stack {stack_id} in {region}...")
-          job_details = oci.resource_manager.models.CreateJobDetails(
-              stack_id=stack_id,
-              job_operation_details=oci.resource_manager.models.CreateApplyJobOperationDetails(
-                  execution_plan_strategy="AUTO_APPROVED"
+          img_match = re.search(r'source_id\s*=\s*"([^"]+)"', tf_text)
+          ssh_match = re.search(r'"ssh_authorized_keys"\s*=\s*"([^"]+)"', tf_text)
+          ocpu_match = re.search(r'ocpus\s*=\s*"?(\d+)"?', tf_text)
+          mem_match = re.search(r'memory_in_gbs\s*=\s*"?(\d+)"?', tf_text)
+          boot_match = re.search(r'boot_volume_size_in_gbs\s*=\s*"?(\d+)"?', tf_text)
+          vpu_match = re.search(r'boot_volume_vpus_per_gb\s*=\s*"?(\d+)"?', tf_text)
+
+          if not img_match or not ssh_match:
+              print("ERROR: Could not extract image_id or ssh_authorized_keys from OCI Stack config.")
+              sys.exit(1)
+
+          image_id = img_match.group(1)
+          ssh_public_key = ssh_match.group(1)
+          ocpus = int(ocpu_match.group(1)) if ocpu_match else 1
+          memory_gb = int(mem_match.group(1)) if mem_match else 6
+          boot_gb = int(boot_match.group(1)) if boot_match else 100
+          boot_vpu = int(vpu_match.group(1)) if vpu_match else 10
+
+          if not (1 <= ocpus <= 2 and 1 <= memory_gb <= 12 and 47 <= boot_gb <= 100 and boot_vpu == 10):
+              print(f"ERROR: Spec safety guard triggered ({ocpus} OCPU / {memory_gb} GB / {boot_gb} GB / {boot_vpu} VPU).")
+              sys.exit(1)
+
+          ads = identity.list_availability_domains(tenancy).data
+          if not ads:
+              print("ERROR: No availability domains found.")
+              sys.exit(1)
+          ad_name = ads[0].name
+
+          subnets = vnet.list_subnets(compartment_id=tenancy).data
+          target_subnet = None
+          for s in subnets:
+              if s.lifecycle_state == "AVAILABLE" and s.display_name == "kid-learning-public-subnet":
+                  target_subnet = s
+                  break
+          if not target_subnet:
+              for s in subnets:
+                  if s.lifecycle_state == "AVAILABLE" and not s.prohibit_public_ip_on_vnic:
+                      target_subnet = s
+                      break
+          if not target_subnet:
+              print("ERROR: No available public subnet found.")
+              sys.exit(1)
+
+          print(
+              f"Loaded stack spec: VM.Standard.A1.Flex | {ocpus} OCPU / {memory_gb} GB RAM | "
+              f"Boot {boot_gb} GB ({boot_vpu} VPU) | assign_public_ip=True | max_attempts={max_attempts}"
+          )
+
+          launch_details = oci.core.models.LaunchInstanceDetails(
+              availability_domain=ad_name,
+              compartment_id=tenancy,
+              display_name="kid-learning-a1",
+              shape="VM.Standard.A1.Flex",
+              shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
+                  ocpus=float(ocpus),
+                  memory_in_gbs=float(memory_gb),
+              ),
+              source_details=oci.core.models.InstanceSourceViaImageDetails(
+                  source_type="image",
+                  image_id=image_id,
+                  boot_volume_size_in_gbs=boot_gb,
+                  boot_volume_vpus_per_gb=boot_vpu,
+              ),
+              create_vnic_details=oci.core.models.CreateVnicDetails(
+                  subnet_id=target_subnet.id,
+                  assign_public_ip=True,
+                  assign_private_dns_record=True,
+                  display_name="kid-learning-vnic",
+              ),
+              metadata={"ssh_authorized_keys": ssh_public_key},
+              is_pv_encryption_in_transit_enabled=True,
+              availability_config=oci.core.models.LaunchInstanceAvailabilityConfigDetails(
+                  recovery_action="RESTORE_INSTANCE",
+              ),
+              instance_options=oci.core.models.InstanceOptions(
+                  are_legacy_imds_endpoints_disabled=True,
               ),
           )
-          job = rm.create_job(job_details).data
-          job_id = job.id
-          print(f"Started job: {job_id}")
 
-          state = job.lifecycle_state
-          deadline = time.time() + 240
-          while state not in {"SUCCEEDED", "FAILED", "CANCELED"} and time.time() < deadline:
-              time.sleep(5)
-              state = rm.get_job(job_id).data.lifecycle_state
-              print(f"Job state: {state}")
-
-          if state == "SUCCEEDED":
-              ip_info = "Check OCI Console"
-              ocpu_ram = "1 OCPU / 6 GB"
-              name = "A1.Flex"
+          deadline = time.time() + 260
+          for attempt in range(1, max_attempts + 1):
               try:
-                  instances = compute.list_instances(compartment_id=tenancy).data
-                  a1 = [i for i in instances if i.shape == "VM.Standard.A1.Flex" and i.lifecycle_state in active_states]
-                  if a1:
-                      inst = a1[0]
-                      name = inst.display_name
-                      ocpu_ram = f"{inst.shape_config.ocpus} OCPU / {inst.shape_config.memory_in_gbs} GB"
-                      attachments = compute.list_vnic_attachments(
-                          compartment_id=tenancy, instance_id=inst.id
-                      ).data
-                      if attachments:
-                          ip_info = vnet.get_vnic(attachments[0].vnic_id).data.public_ip or ip_info
-              except Exception as exc:
-                  print(f"Post-success lookup warning: {exc}")
-
-              msg = (
-                  f"SAN THANH CONG VPS ORACLE A1.FLEX!\n"
-                  f"Region: {region}\n"
-                  f"Name: {name}\n"
-                  f"Spec: {ocpu_ram}\n"
-                  f"Public IP: {ip_info}\n"
-                  f"Workflow da tu dong tat."
-              )
-              print(msg)
-              send_telegram(msg)
-              set_output("should_disable", "true")
-              sys.exit(0)
-
-          log_lines = []
-          error_lines = []
-          try:
-              logs = oci.pagination.list_call_get_all_results(
-                  rm.get_job_logs, job_id
-              ).data
-              for entry in logs:
-                  m = getattr(entry, "message", None)
-                  lvl = getattr(entry, "level", "")
-                  if m:
-                      log_lines.append(m)
-                      if lvl in {"ERROR", "FATAL"}:
-                          error_lines.append(m)
-          except Exception as exc:
-              print(f"Could not fetch job logs: {exc}")
-              try:
-                  raw = rm.get_job_logs_content(job_id).data
-                  if isinstance(raw, bytes):
-                      raw = raw.decode("utf-8", errors="replace")
-                  if raw:
-                      log_lines.append(str(raw))
-              except Exception as exc2:
-                  print(f"Fallback get_job_logs_content failed: {exc2}")
-
-          full_text = "\n".join(log_lines)
-          for line in log_lines:
-              if "ocpus" in line or "memory_in_gbs" in line:
-                  print(f"Plan spec: {line.strip()}")
-          err_text = "\n".join(error_lines) or "\n".join(log_lines[-10:])
-          print(f"Job ended with state={state}\nErrors:\n{err_text}")
-
-          lower_text = full_text.lower()
-          if "out of host capacity" in lower_text or "out of capacity" in lower_text:
-              print("Out of host capacity - will retry automatically on next schedule.")
-              if is_manual_ping:
-                  send_telegram(
-                      f"Test OCI A1.Flex Hunter OK!\n"
-                      f"Ket noi OCI & Stack thanh cong, hien tai {region} dang Out of host capacity.\n"
-                      f"Bot se tu dong san dinh ky 20 phut/lan va bao ngay khi thanh cong."
+                  resp = compute.launch_instance(launch_details)
+                  inst = resp.data
+                  ip_info = lookup_public_ip(compute, vnet, tenancy, inst.id, wait_seconds=35)
+                  msg = (
+                      f"SAN THANH CONG VPS ORACLE A1.FLEX!\n"
+                      f"Region: {region}\n"
+                      f"Name: {inst.display_name}\n"
+                      f"Spec: {ocpus} OCPU / {memory_gb} GB RAM | Boot {boot_gb} GB\n"
+                      f"Public IP: {ip_info}\n"
+                      f"Workflow da tu dong tat."
                   )
-              sys.exit(0)
+                  print(f"Attempt {attempt}/{max_attempts}: SUCCESS! Instance provisioned; details sent to Telegram.")
+                  send_telegram(msg)
+                  set_output("should_disable", "true")
+                  sys.exit(0)
+              except oci.exceptions.ServiceError as exc:
+                  err_msg = (exc.message or "").lower()
+                  if "out of host capacity" in err_msg or "out of capacity" in err_msg:
+                      print(f"Attempt {attempt}/{max_attempts}: Out of host capacity.")
+                  elif exc.status == 429 or exc.code == "TooManyRequests":
+                      print(f"Attempt {attempt}/{max_attempts}: Rate limited (429); stopping this run cleanly.")
+                      sys.exit(0)
+                  else:
+                      print(f"Attempt {attempt}/{max_attempts}: Unexpected OCI ServiceError (status={exc.status}, code={exc.code}).")
+                      send_telegram(
+                          f"Canh bao OCI A1.Flex Hunter gap loi API (status={exc.status}, code={exc.code}):\n"
+                          f"{(exc.message or '')[:400]}"
+                      )
+                      sys.exit(1)
 
-          send_telegram(
-              f"Canh bao OCI A1.Flex Hunter gap loi khac (state={state}):\n"
-              f"{err_text[:600] or 'Xem log tren GitHub Actions'}"
-          )
-          sys.exit(1)
+              if attempt < max_attempts:
+                  if time.time() + sleep_seconds >= deadline:
+                      print("Reached run time budget; ending cleanly for next scheduled run.")
+                      break
+                  time.sleep(sleep_seconds)
+
+          if is_manual_ping:
+              send_telegram(
+                  f"Test OCI A1.Flex Hunter (Direct API) OK!\n"
+                  f"Spec: {ocpus} OCPU / {memory_gb} GB RAM | Boot {boot_gb} GB | Public IP=True\n"
+                  f"Hien tai {region} dang Out of host capacity.\n"
+                  f"Bot se tu dong san moi 45 giay (24/24) va bao ngay khi thanh cong."
+              )
+          print("Run completed cleanly (Out of host capacity).")
           PY
 
       - name: Disable workflow after success
