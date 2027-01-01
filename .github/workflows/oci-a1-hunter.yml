@@ -208,7 +208,9 @@ jobs:
           log_lines = []
           error_lines = []
           try:
-              logs = rm.get_job_logs(job_id, limit=50).data
+              logs = oci.pagination.list_call_get_all_results(
+                  rm.get_job_logs, job_id
+              ).data
               for entry in logs:
                   m = getattr(entry, "message", None)
                   lvl = getattr(entry, "level", "")
@@ -218,12 +220,24 @@ jobs:
                           error_lines.append(m)
           except Exception as exc:
               print(f"Could not fetch job logs: {exc}")
+              try:
+                  raw = rm.get_job_logs_content(job_id).data
+                  if isinstance(raw, bytes):
+                      raw = raw.decode("utf-8", errors="replace")
+                  if raw:
+                      log_lines.append(str(raw))
+              except Exception as exc2:
+                  print(f"Fallback get_job_logs_content failed: {exc2}")
 
           full_text = "\n".join(log_lines)
+          for line in log_lines:
+              if "ocpus" in line or "memory_in_gbs" in line:
+                  print(f"Plan spec: {line.strip()}")
           err_text = "\n".join(error_lines) or "\n".join(log_lines[-10:])
           print(f"Job ended with state={state}\nErrors:\n{err_text}")
 
-          if "Out of host capacity" in full_text or "Out of capacity" in full_text:
+          lower_text = full_text.lower()
+          if "out of host capacity" in lower_text or "out of capacity" in lower_text:
               print("Out of host capacity - will retry automatically on next schedule.")
               if is_manual_ping:
                   send_telegram(
