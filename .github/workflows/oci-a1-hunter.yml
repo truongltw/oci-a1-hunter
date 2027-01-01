@@ -1,0 +1,252 @@
+name: OCI A1.Flex Hunter
+
+on:
+  schedule:
+    - cron: '*/20 * * * *'
+  workflow_dispatch:
+    inputs:
+      send_status_ping:
+        description: 'Send Telegram status message even when out of capacity (for testing)'
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: oci-a1-hunter
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  hunt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install OCI SDK
+        run: pip install --quiet oci
+
+      - name: Run OCI Resource Manager Apply
+        id: oci_hunt
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_STACK_ID: ${{ secrets.OCI_STACK_ID }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          EVENT_NAME: ${{ github.event_name }}
+          SEND_STATUS_PING: ${{ inputs.send_status_ping }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.request
+          import oci
+
+          def send_telegram(text: str) -> None:
+              token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+              chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+              if not token or not chat_id:
+                  print("WARNING: Telegram credentials missing; skipping notification.")
+                  return
+              url = f"https://api.telegram.org/bot{token}/sendMessage"
+              payload = json.dumps({"chat_id": chat_id, "text": text}).encode("utf-8")
+              req = urllib.request.Request(
+                  url,
+                  data=payload,
+                  headers={"Content-Type": "application/json"},
+                  method="POST",
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  print(f"Telegram HTTP {resp.status}")
+
+          def set_output(name: str, value: str) -> None:
+              gh_out = os.environ.get("GITHUB_OUTPUT")
+              if gh_out:
+                  with open(gh_out, "a", encoding="utf-8") as f:
+                      f.write(f"{name}={value}\n")
+
+          required = [
+              "OCI_USER_OCID",
+              "OCI_TENANCY_OCID",
+              "OCI_FINGERPRINT",
+              "OCI_REGION",
+              "OCI_PRIVATE_KEY",
+              "OCI_STACK_ID",
+          ]
+          missing = [k for k in required if not os.environ.get(k, "").strip()]
+          if missing:
+              print(f"ERROR: Missing secrets: {', '.join(missing)}")
+              sys.exit(1)
+
+          key_path = "/tmp/oci_api_key.pem"
+          pem = os.environ["OCI_PRIVATE_KEY"].replace("\r\n", "\n").strip() + "\n"
+          with open(key_path, "w", encoding="utf-8") as f:
+              f.write(pem)
+          os.chmod(key_path, 0o600)
+
+          tenancy = os.environ["OCI_TENANCY_OCID"].strip()
+          stack_id = os.environ["OCI_STACK_ID"].strip()
+          region = os.environ["OCI_REGION"].strip()
+          is_manual_ping = (
+              os.environ.get("EVENT_NAME") == "workflow_dispatch"
+              and os.environ.get("SEND_STATUS_PING", "").lower() == "true"
+          )
+
+          config = {
+              "user": os.environ["OCI_USER_OCID"].strip(),
+              "key_file": key_path,
+              "fingerprint": os.environ["OCI_FINGERPRINT"].strip(),
+              "tenancy": tenancy,
+              "region": region,
+          }
+          oci.config.validate_config(config)
+
+          compute = oci.core.ComputeClient(config)
+          vnet = oci.core.VirtualNetworkClient(config)
+          rm = oci.resource_manager.ResourceManagerClient(config)
+
+          active_states = {"PROVISIONING", "RUNNING", "STARTING", "STOPPING", "STOPPED"}
+          instances = compute.list_instances(compartment_id=tenancy).data
+          a1_instances = [
+              inst for inst in instances
+              if inst.shape == "VM.Standard.A1.Flex" and inst.lifecycle_state in active_states
+          ]
+          if a1_instances:
+              inst = a1_instances[0]
+              ip_info = "N/A"
+              try:
+                  attachments = compute.list_vnic_attachments(
+                      compartment_id=tenancy, instance_id=inst.id
+                  ).data
+                  if attachments:
+                      vnic = vnet.get_vnic(attachments[0].vnic_id).data
+                      ip_info = vnic.public_ip or "N/A"
+              except Exception as exc:
+                  print(f"Could not fetch VNIC IP: {exc}")
+              msg = (
+                  f"OCI A1.Flex da ton tai!\n"
+                  f"Name: {inst.display_name}\n"
+                  f"State: {inst.lifecycle_state}\n"
+                  f"OCPU/RAM: {inst.shape_config.ocpus} OCPU / {inst.shape_config.memory_in_gbs} GB\n"
+                  f"Public IP: {ip_info}\n"
+                  f"Workflow se tu dong tat."
+              )
+              print(msg)
+              send_telegram(msg)
+              set_output("should_disable", "true")
+              sys.exit(0)
+
+          recent_jobs = rm.list_jobs(
+              stack_id=stack_id, sort_by="TIMECREATED", sort_order="DESC", limit=1
+          ).data
+          if recent_jobs and recent_jobs[0].lifecycle_state in {"ACCEPTED", "IN_PROGRESS"}:
+              print(f"Job {recent_jobs[0].id} is still {recent_jobs[0].lifecycle_state}; skipping.")
+              sys.exit(0)
+
+          print(f"Creating Apply job for stack {stack_id} in {region}...")
+          job_details = oci.resource_manager.models.CreateJobDetails(
+              stack_id=stack_id,
+              job_operation_details=oci.resource_manager.models.CreateApplyJobOperationDetails(
+                  execution_plan_strategy="AUTO_APPROVED"
+              ),
+          )
+          job = rm.create_job(job_details).data
+          job_id = job.id
+          print(f"Started job: {job_id}")
+
+          state = job.lifecycle_state
+          deadline = time.time() + 240
+          while state not in {"SUCCEEDED", "FAILED", "CANCELED"} and time.time() < deadline:
+              time.sleep(5)
+              state = rm.get_job(job_id).data.lifecycle_state
+              print(f"Job state: {state}")
+
+          if state == "SUCCEEDED":
+              ip_info = "Check OCI Console"
+              ocpu_ram = "1 OCPU / 6 GB"
+              name = "A1.Flex"
+              try:
+                  instances = compute.list_instances(compartment_id=tenancy).data
+                  a1 = [i for i in instances if i.shape == "VM.Standard.A1.Flex" and i.lifecycle_state in active_states]
+                  if a1:
+                      inst = a1[0]
+                      name = inst.display_name
+                      ocpu_ram = f"{inst.shape_config.ocpus} OCPU / {inst.shape_config.memory_in_gbs} GB"
+                      attachments = compute.list_vnic_attachments(
+                          compartment_id=tenancy, instance_id=inst.id
+                      ).data
+                      if attachments:
+                          ip_info = vnet.get_vnic(attachments[0].vnic_id).data.public_ip or ip_info
+              except Exception as exc:
+                  print(f"Post-success lookup warning: {exc}")
+
+              msg = (
+                  f"SAN THANH CONG VPS ORACLE A1.FLEX!\n"
+                  f"Region: {region}\n"
+                  f"Name: {name}\n"
+                  f"Spec: {ocpu_ram}\n"
+                  f"Public IP: {ip_info}\n"
+                  f"Workflow da tu dong tat."
+              )
+              print(msg)
+              send_telegram(msg)
+              set_output("should_disable", "true")
+              sys.exit(0)
+
+          log_lines = []
+          error_lines = []
+          try:
+              logs = rm.get_job_logs(job_id, limit=50).data
+              for entry in logs:
+                  m = getattr(entry, "message", None)
+                  lvl = getattr(entry, "level", "")
+                  if m:
+                      log_lines.append(m)
+                      if lvl in {"ERROR", "FATAL"}:
+                          error_lines.append(m)
+          except Exception as exc:
+              print(f"Could not fetch job logs: {exc}")
+
+          full_text = "\n".join(log_lines)
+          err_text = "\n".join(error_lines) or "\n".join(log_lines[-10:])
+          print(f"Job ended with state={state}\nErrors:\n{err_text}")
+
+          if "Out of host capacity" in full_text or "Out of capacity" in full_text:
+              print("Out of host capacity - will retry automatically on next schedule.")
+              if is_manual_ping:
+                  send_telegram(
+                      f"Test OCI A1.Flex Hunter OK!\n"
+                      f"Ket noi OCI & Stack thanh cong, hien tai {region} dang Out of host capacity.\n"
+                      f"Bot se tu dong san dinh ky 20 phut/lan va bao ngay khi thanh cong."
+                  )
+              sys.exit(0)
+
+          send_telegram(
+              f"Canh bao OCI A1.Flex Hunter gap loi khac (state={state}):\n"
+              f"{err_text[:600] or 'Xem log tren GitHub Actions'}"
+          )
+          sys.exit(1)
+          PY
+
+      - name: Disable workflow after success
+        if: steps.oci_hunt.outputs.should_disable == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          curl -fsSL -X PUT \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/oci-a1-hunter.yml/disable"
+          echo "Workflow disabled automatically."
