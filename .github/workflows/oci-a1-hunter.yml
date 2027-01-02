@@ -2,19 +2,24 @@ name: OCI A1.Flex Hunter
 
 on:
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '17 */3 * * *'
   workflow_dispatch:
     inputs:
       send_status_ping:
         description: 'Send Telegram status ping on Out of host capacity (for testing)'
         required: false
-        default: true
+        default: false
         type: boolean
       max_attempts:
-        description: 'Number of launch_instance attempts for this manual run'
+        description: 'Number of launch_instance attempts for this run (1-30)'
         required: false
-        default: '1'
+        default: '25'
         type: string
+      auto_chain:
+        description: 'Automatically trigger the next batch after 60s cooldown'
+        required: false
+        default: true
+        type: boolean
 
 concurrency:
   group: oci-a1-hunter
@@ -27,7 +32,7 @@ permissions:
 jobs:
   hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 32
     steps:
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -132,12 +137,12 @@ jobs:
 
           if is_manual:
               try:
-                  max_attempts = max(1, min(40, int(os.environ.get("MANUAL_ATTEMPTS", "1") or "1")))
+                  max_attempts = max(1, min(30, int(os.environ.get("MANUAL_ATTEMPTS", "25") or "25")))
               except ValueError:
-                  max_attempts = 1
+                  max_attempts = 25
           else:
-              max_attempts = 33
-          sleep_seconds = 45
+              max_attempts = 25
+          sleep_seconds = 60
 
           config = {
               "user": os.environ["OCI_USER_OCID"].strip(),
@@ -175,7 +180,6 @@ jobs:
               set_output("should_disable", "true")
               sys.exit(0)
 
-          # Read image_id, ssh_authorized_keys, and spec from the user's private OCI Stack (keeps repo 100% free of personal IDs/keys)
           tf_resp = rm.get_stack_tf_config(stack_id)
           raw_zip = tf_resp.data if isinstance(tf_resp.data, (bytes, bytearray)) else tf_resp.data.content
           tf_text = ""
@@ -229,7 +233,8 @@ jobs:
 
           print(
               f"Loaded stack spec: VM.Standard.A1.Flex | {ocpus} OCPU / {memory_gb} GB RAM | "
-              f"Boot {boot_gb} GB ({boot_vpu} VPU) | assign_public_ip=True | max_attempts={max_attempts}"
+              f"Boot {boot_gb} GB ({boot_vpu} VPU) | assign_public_ip=True | "
+              f"max_attempts={max_attempts} | interval={sleep_seconds}s"
           )
 
           launch_details = oci.core.models.LaunchInstanceDetails(
@@ -286,7 +291,8 @@ jobs:
                   if "out of host capacity" in err_msg or "out of capacity" in err_msg:
                       print(f"Attempt {attempt}/{max_attempts}: Out of host capacity.")
                   elif exc.status == 429 or exc.code == "TooManyRequests":
-                      print(f"Attempt {attempt}/{max_attempts}: Rate limited (429); stopping this run cleanly.")
+                      print(f"Attempt {attempt}/{max_attempts}: Rate limited (429); backing off 120s and ending batch cleanly.")
+                      time.sleep(120)
                       sys.exit(0)
                   else:
                       print(f"Attempt {attempt}/{max_attempts}: Unexpected OCI ServiceError (status={exc.status}, code={exc.code}).")
@@ -298,18 +304,18 @@ jobs:
 
               if attempt < max_attempts:
                   if time.time() + sleep_seconds >= deadline:
-                      print("Reached run time budget; ending cleanly for next scheduled run.")
+                      print("Reached run time budget; ending batch cleanly.")
                       break
                   time.sleep(sleep_seconds)
 
           if is_manual_ping:
               send_telegram(
-                  f"Test OCI A1.Flex Hunter (Direct API) OK!\n"
+                  f"Test OCI A1.Flex Hunter (Auto-Chain 60s) OK!\n"
                   f"Spec: {ocpus} OCPU / {memory_gb} GB RAM | Boot {boot_gb} GB | Public IP=True\n"
                   f"Hien tai {region} dang Out of host capacity.\n"
-                  f"Bot se tu dong san moi 45 giay (24/24) va bao ngay khi thanh cong."
+                  f"Bot se tu dong noi chuoi 24/24 (60 giay/lan) va bao ngay khi thanh cong."
               )
-          print("Run completed cleanly (Out of host capacity).")
+          print("Batch completed cleanly (Out of host capacity).")
           PY
 
       - name: Disable workflow after success
@@ -322,3 +328,30 @@ jobs:
             -H "Authorization: Bearer ${GH_TOKEN}" \
             "https://api.github.com/repos/${{ github.repository }}/actions/workflows/oci-a1-hunter.yml/disable"
           echo "Workflow disabled automatically."
+
+      - name: Cooldown 60s and chain next batch
+        if: success() && steps.oci_hunt.outputs.should_disable != 'true' && (github.event_name == 'schedule' || inputs.auto_chain == true)
+        env:
+          GH_DISPATCH_PAT: ${{ secrets.GH_DISPATCH_PAT }}
+        run: |
+          if [ -z "${GH_DISPATCH_PAT}" ]; then
+            echo "GH_DISPATCH_PAT secret is not set; skipping auto-chain."
+            exit 0
+          fi
+          echo "Cooling down 60s before chaining next batch..."
+          sleep 60
+          HTTP_CODE=$(curl -sS -o /tmp/dispatch_resp.txt -w "%{http_code}" -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_DISPATCH_PAT}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/oci-a1-hunter.yml/dispatches" \
+            -d '{"ref":"main","inputs":{"send_status_ping":"false","max_attempts":"25","auto_chain":"true"}}')
+          echo "Dispatch HTTP ${HTTP_CODE}"
+          if [ "${HTTP_CODE}" = "422" ] && grep -qi "disabled" /tmp/dispatch_resp.txt; then
+            echo "Workflow is disabled; stopping chain cleanly."
+            exit 0
+          fi
+          if [ "${HTTP_CODE}" != "204" ]; then
+            cat /tmp/dispatch_resp.txt || true
+            exit 1
+          fi
